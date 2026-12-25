@@ -1,0 +1,38 @@
+groups:
+  - name: vllm-serving-alerts
+    rules:
+      - alert: VllmDown
+        expr: up{job="vllm"} == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "vLLM endpoint is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than 15 seconds."
+
+      - alert: VllmHighKvCacheUsage
+        expr: (vllm:kv_cache_usage_perc or vllm:gpu_cache_usage_perc) > 0.85
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "vLLM KV cache usage above 85%"
+          description: "KV cache saturation may trigger request queuing or preemption."
+
+      - alert: VllmQueueBacklog
+        expr: vllm:num_requests_waiting > 8
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "vLLM waiting queue is growing"
+          description: "More than 8 requests have been waiting for over 30 seconds."
+
+      - alert: VllmPreemptionsDetected
+        expr: increase(vllm:num_preemptions_total[1m]) > 0
+        for: 10s
+        labels:
+          severity: warning
+        annotations:
+          summary: "vLLM request preemption detected"
+          description: "KV cache pressure caused at least one preemption in the last minute."

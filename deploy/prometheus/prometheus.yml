@@ -1,0 +1,15 @@
+global:
+  # Scrape /metrics every 2s to capture traffic spikes accurately
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  - job_name: vllm
+    metrics_path: /metrics
+    static_configs:
+      # host.docker.internal targets a server running on the host machine.
+      # Change to "vllm:8000" when running vLLM inside Docker Compose.
+      - targets: ["host.docker.internal:8000"]
