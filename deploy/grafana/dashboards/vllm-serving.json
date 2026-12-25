@@ -87,22 +87,22 @@
     },
     {
       "id": 5,
-      "title": "GPU VRAM Usage (MiB) — DCGM",
+      "title": "GPU VRAM Usage — DCGM",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "fieldConfig": {
-        "defaults": { "unit": "decmbytes", "min": 0 },
+        "defaults": { "unit": "bytes", "min": 0 },
         "overrides": []
       },
       "targets": [
         {
-          "expr": "DCGM_FI_DEV_FB_USED",
+          "expr": "DCGM_FI_DEV_FB_USED_BYTES or (DCGM_FI_DEV_FB_USED * 1048576)",
           "legendFormat": "VRAM used ({{gpu}})",
           "refId": "A"
         },
         {
-          "expr": "DCGM_FI_DEV_FB_FREE",
+          "expr": "DCGM_FI_DEV_FB_FREE_BYTES or (DCGM_FI_DEV_FB_FREE * 1048576)",
           "legendFormat": "VRAM free ({{gpu}})",
           "refId": "B"
         }
@@ -115,12 +115,12 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "fieldConfig": {
-        "defaults": { "unit": "percent", "min": 0, "max": 100 },
+        "defaults": { "unit": "percentunit", "min": 0, "max": 1 },
         "overrides": []
       },
       "targets": [
         {
-          "expr": "DCGM_FI_DEV_GPU_UTIL",
+          "expr": "DCGM_FI_DEV_GPU_UTIL_RATIO or (DCGM_FI_DEV_GPU_UTIL / 100)",
           "legendFormat": "GPU util ({{gpu}})",
           "refId": "A"
         }
