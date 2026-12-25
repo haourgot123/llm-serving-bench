@@ -15,6 +15,7 @@ INPUT_LEN="${INPUT_LEN:-512}"                  # Prompt length in tokens (random
 OUTPUT_LEN="${OUTPUT_LEN:-128}"                # Output tokens generated per request
 PREFIX_LEN="${PREFIX_LEN:-256}"                # Shared prefix tokens (0 disables; >0 tests prefix caching)
 NUM_PROMPTS="${NUM_PROMPTS:-100}"              # Total requests sent at each sweep step
+WARMUP="${WARMUP:-5}"                          # Warmup requests sent before sweep to avoid cold-start skew (0 skips)
 RATES="${RATES:-1 2 4 8}"                      # Space-separated arrival rates (req/s) for MODE=rate
 CCUS="${CCUS:-4 8 16 32}"                      # Space-separated concurrency levels for MODE=ccu
 
@@ -33,6 +34,22 @@ elif [ "$MODE" = "ccu" ]; then
 else
   echo "Invalid MODE='$MODE'. Use 'rate' or 'ccu'." >&2
   exit 1
+fi
+
+if [ "$WARMUP" -gt 0 ]; then
+  echo ">>> [$NAME] warmup ($WARMUP requests, not saved)"
+  vllm bench serve \
+    --backend openai-chat \
+    --base-url "$BASE_URL" \
+    --endpoint /v1/chat/completions \
+    --model "$MODEL" \
+    --dataset-name random \
+    --random-input-len "$INPUT_LEN" \
+    --random-output-len 16 \
+    "${EXTRA[@]}" \
+    --num-prompts "$WARMUP" \
+    --request-rate inf \
+    --ignore-eos > /dev/null
 fi
 
 for VAL in $VALUES; do

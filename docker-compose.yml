@@ -35,7 +35,8 @@ services:
   # Enable only on Linux hosts with an NVIDIA GPU:
   # docker compose --profile gpu up -d
   vllm:
-    image: vllm/vllm-openai:latest
+    # Default to CUDA 13.0 image for broad driver compatibility (override with VLLM_TAG=latest on CUDA 13.2+)
+    image: vllm/vllm-openai:${VLLM_TAG:-latest-cu130}
     container_name: llm-bench-vllm
     profiles: ["gpu"]
     ports:
@@ -54,6 +55,23 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # NVIDIA GPU metrics exporter (VRAM, GPU utilization, temp, power) on :9400/metrics
+  dcgm-exporter:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter:latest
+    container_name: llm-bench-dcgm
+    profiles: ["gpu"]
+    cap_add:
+      - SYS_ADMIN
+    ports:
+      - "9400:9400"
     deploy:
       resources:
         reservations:

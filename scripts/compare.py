@@ -8,7 +8,7 @@ Supports both sweep modes automatically:
 Usage:
     python3 scripts/compare.py results/baseline results/tuned
     python3 scripts/compare.py results/baseline results/tuned \
-        --slo-ttft 600 --slo-tpot 50 --gpu-usd-per-hour 0.35 --report results/report.md
+        --slo-ttft 600 --slo-tpot 50 --gpu-usd-per-hour 0.237 --report results/report.md
 """
 from __future__ import annotations
 
@@ -58,6 +58,30 @@ def _fmt_ms(raw: dict | None, field: str) -> str:
     return f"{float(raw[field]):.1f}ms"
 
 
+def _fmt_delta(a_val: float | None, b_val: float | None) -> str:
+    if a_val is None or b_val is None or a_val <= 0:
+        return "-"
+    pct = (b_val - a_val) / a_val * 100.0
+    return f"{pct:+.1f}%"
+
+
+def _extract_workload_meta(a: dict[float, dict], b: dict[float, dict]) -> dict[str, str]:
+    sample = next(iter(b.values()), None) or next(iter(a.values()), None) or {}
+    completed = int(sample.get("completed") or 0)
+    avg_in = (float(sample.get("total_input_tokens", 0)) / completed) if completed > 0 else 0.0
+    avg_out = (float(sample.get("total_output_tokens", 0)) / completed) if completed > 0 else 0.0
+    return {
+        "model": str(sample.get("model_id", "unknown")),
+        "backend": str(sample.get("backend", "unknown")),
+        "num_prompts": str(sample.get("num_prompts", "unknown")),
+        "burstiness": str(sample.get("burstiness", "unknown")),
+        "avg_in_tok": f"{avg_in:.0f}" if completed > 0 else "unknown",
+        "avg_out_tok": f"{avg_out:.0f}" if completed > 0 else "unknown",
+        "date_a": str(next(iter(a.values()), {}).get("date", "unknown")),
+        "date_b": str(next(iter(b.values()), {}).get("date", "unknown")),
+    }
+
+
 def build_rows(
     a: dict[float, dict],
     b: dict[float, dict],
@@ -88,8 +112,15 @@ def build_rows(
                 "b_tok": f"{float(rb.get('output_throughput', 0)):.1f}" if rb else "-",
                 "a_cost": f"${ca:.3f}" if ca is not None else "-",
                 "b_cost": f"${cb:.3f}" if cb is not None else "-",
+                "a_peak_conc": str(ra.get("max_concurrent_requests", "-")) if ra else "-",
+                "b_peak_conc": str(rb.get("max_concurrent_requests", "-")) if rb else "-",
                 "a_slo": status(ra, slo_ttft, slo_tpot) if ra else "-",
                 "b_slo": status(rb, slo_ttft, slo_tpot) if rb else "-",
+                "d_ttft": _fmt_delta(ra.get("p95_ttft_ms") if ra else None, rb.get("p95_ttft_ms") if rb else None),
+                "d_tpot": _fmt_delta(ra.get("p95_tpot_ms") if ra else None, rb.get("p95_tpot_ms") if rb else None),
+                "d_e2e": _fmt_delta(ra.get("p95_e2el_ms") if ra else None, rb.get("p95_e2el_ms") if rb else None),
+                "d_tok": _fmt_delta(ra.get("output_throughput") if ra else None, rb.get("output_throughput") if rb else None),
+                "d_cost": _fmt_delta(ca, cb),
             }
         )
     return rows
@@ -100,10 +131,38 @@ def max_passing_key(run: dict[float, dict], slo_ttft: float, slo_tpot: float) ->
     return max(passing) if passing else None
 
 
+def detect_anomalies(
+    a: dict[float, dict],
+    b: dict[float, dict],
+    keys: list[float],
+    label: str,
+) -> list[str]:
+    notes: list[str] = []
+    for k in keys:
+        k_str = f"{k:.0f}" if k.is_integer() else f"{k:.1f}"
+        for run_label, run in (("Run A", a), ("Run B", b)):
+            raw = run.get(k)
+            if not raw:
+                continue
+            failed = int(raw.get("failed") or 0)
+            if failed > 0:
+                notes.append(f"{run_label} at `{label}={k_str}` had **{failed} failed request(s)**.")
+            p95_ttft = float(raw.get("p95_ttft_ms") or 0.0)
+            if p95_ttft > 10_000:
+                notes.append(
+                    f"{run_label} at `{label}={k_str}` recorded extreme `p95 TTFT = {p95_ttft:.1f}ms` "
+                    "(likely cold-start skew or severe queue saturation — verify warmup was enabled)."
+                )
+    return notes
+
+
 def render_markdown(
     mode: str,
     dir_a: str,
     dir_b: str,
+    a: dict[float, dict],
+    b: dict[float, dict],
+    keys: list[float],
     rows: list[dict[str, str]],
     max_a: float | None,
     max_b: float | None,
@@ -113,17 +172,60 @@ def render_markdown(
 ) -> str:
     label = "CCU" if mode == "ccu" else "Rate"
     unit = "concurrent" if mode == "ccu" else "req/s"
+    meta = _extract_workload_meta(a, b)
     max_a_str = f"{max_a:.1f} {unit}" if max_a is not None else "None"
     max_b_str = f"{max_b:.1f} {unit}" if max_b is not None else "None"
 
     lines = [
         "# Benchmark Comparison Report",
         "",
-        f"- **Sweep mode:** `{mode}`",
-        f"- **Run A:** `{dir_a}` (max passing {label}: **{max_a_str}**)",
-        f"- **Run B:** `{dir_b}` (max passing {label}: **{max_b_str}**)",
-        f"- **SLO:** `p95 TTFT <= {slo_ttft:.0f} ms`, `p95 TPOT <= {slo_tpot:.0f} ms`",
-        f"- **GPU Cost Assumption:** `${gpu_usd_per_hour:.2f}/hr`",
+        "## 1. Test Context & Scenario",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        f"| **Run A (Baseline)** | `{dir_a}` (captured `{meta['date_a']}`) |",
+        f"| **Run B (Tuned)** | `{dir_b}` (captured `{meta['date_b']}`) |",
+        f"| **Model** | `{meta['model']}` |",
+        f"| **Backend** | `{meta['backend']}` |",
+        f"| **Sweep mode** | `{mode}` ({label}: {', '.join(r['key'] for r in rows)}) |",
+        f"| **Workload shape** | `{meta['num_prompts']}` prompts/step, avg `{meta['avg_in_tok']}` in / `{meta['avg_out_tok']}` out tok, burstiness `{meta['burstiness']}` |",
+        f"| **SLO criteria** | `p95 TTFT <= {slo_ttft:.0f} ms`, `p95 TPOT <= {slo_tpot:.0f} ms` |",
+        f"| **GPU cost assumption** | `${gpu_usd_per_hour:.3f}/hr` |",
+        "",
+        "## 2. Executive Summary",
+        "",
+        f"- **Max passing {label} (Run A):** `{max_a_str}`",
+        f"- **Max passing {label} (Run B):** `{max_b_str}`",
+    ]
+
+    # Summarize delta at the highest shared passing point
+    shared_pass = [
+        k for k in keys
+        if k in a and k in b
+        and status(a[k], slo_ttft, slo_tpot) == "PASS"
+        and status(b[k], slo_ttft, slo_tpot) == "PASS"
+    ]
+    if shared_pass:
+        best_k = max(shared_pass)
+        best_k_str = f"{best_k:.0f}" if best_k.is_integer() else f"{best_k:.1f}"
+        best_row = next(r for r in rows if r["key"] == best_k_str)
+        lines.append(
+            f"- **At highest shared passing {label} (`{best_k_str}`):** "
+            f"`p95 TTFT` **{best_row['d_ttft']}** ({best_row['a_ttft']} → {best_row['b_ttft']}), "
+            f"`p95 TPOT` **{best_row['d_tpot']}** ({best_row['a_tpot']} → {best_row['b_tpot']}), "
+            f"`p95 E2E` **{best_row['d_e2e']}** ({best_row['a_e2e']} → {best_row['b_e2e']}), "
+            f"`tok/s` **{best_row['d_tok']}** ({best_row['a_tok']} → {best_row['b_tok']})."
+        )
+
+    anomalies = detect_anomalies(a, b, keys, label)
+    if anomalies:
+        lines += ["", "### Data Quality Warnings", ""]
+        for note in anomalies:
+            lines.append(f"- {note}")
+
+    lines += [
+        "",
+        "## 3. Side-by-Side Comparison",
         "",
         f"| {label} | A req/s | B req/s | A TTFT p95 | B TTFT p95 | A TTFT p99 | B TTFT p99 | A TPOT p95 | B TPOT p95 | A E2E p95 | B E2E p95 | A tok/s | B tok/s | A $/1M | B $/1M | A/B SLO |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
@@ -135,7 +237,31 @@ def render_markdown(
             f"| {row['a_tpot']} | {row['b_tpot']} | {row['a_e2e']} | {row['b_e2e']} "
             f"| {row['a_tok']} | {row['b_tok']} | {row['a_cost']} | {row['b_cost']} | {row['a_slo']}/{row['b_slo']} |"
         )
-    lines.append("")
+
+    lines += [
+        "",
+        "## 4. Relative Improvement (Run B vs Run A)",
+        "",
+        "> Negative `%` is better for latency (`TTFT`, `TPOT`, `E2E`) and cost (`$/1M`). Positive `%` is better for throughput (`tok/s`).",
+        "",
+        f"| {label} | Δ TTFT p95 | Δ TPOT p95 | Δ E2E p95 | Δ tok/s | Δ $/1M | Peak Conc (A/B) |",
+        "|---:|---:|---:|---:|---:|---:|:---:|",
+    ]
+    for row in rows:
+        lines.append(
+            f"| {row['key']} | {row['d_ttft']} | {row['d_tpot']} | {row['d_e2e']} "
+            f"| {row['d_tok']} | {row['d_cost']} | {row['a_peak_conc']}/{row['b_peak_conc']} |"
+        )
+
+    lines += [
+        "",
+        "## 5. Analysis Notes (Fill from Grafana / DCGM)",
+        "",
+        "- **Bottleneck observed:** *(e.g. KV cache near 100%, `running` capped at `--max-num-seqs`, prefill stalls, or GPU compute saturated)*",
+        "- **Prefix cache hit rate:** *(record peak/steady-state % from Grafana)*",
+        "- **Next tuning step:** *(e.g. increase `--max-num-seqs`, tune `--max-num-batched-tokens`, or try quantization)*",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -145,7 +271,7 @@ def main() -> None:
     ap.add_argument("dir_b", help="Run B directory (e.g. results/tuned)")
     ap.add_argument("--slo-ttft", type=float, default=600.0, help="p95 TTFT threshold (ms)")
     ap.add_argument("--slo-tpot", type=float, default=50.0, help="p95 TPOT threshold (ms)")
-    ap.add_argument("--gpu-usd-per-hour", type=float, default=0.35, help="GPU hourly price in USD")
+    ap.add_argument("--gpu-usd-per-hour", type=float, default=0.237, help="GPU hourly price in USD")
     ap.add_argument("--report", default="", help="Optional path to write a Markdown report")
     args = ap.parse_args()
 
@@ -164,7 +290,7 @@ def main() -> None:
 
     print(
         f"Mode: {mode} | SLO: p95 TTFT <= {args.slo_ttft:.0f} ms, p95 TPOT <= {args.slo_tpot:.0f} ms "
-        f"| GPU: ${args.gpu_usd_per_hour:.2f}/hr\n"
+        f"| GPU: ${args.gpu_usd_per_hour:.3f}/hr\n"
     )
     print(
         f"{label:>4} | {'A req/s':>7} | {'B req/s':>7} | {'A TTFT95':>9} | {'B TTFT95':>9} "
@@ -184,7 +310,7 @@ def main() -> None:
         report_path = Path(args.report)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         md = render_markdown(
-            mode, args.dir_a, args.dir_b, rows, max_a, max_b,
+            mode, args.dir_a, args.dir_b, a, b, keys, rows, max_a, max_b,
             args.slo_ttft, args.slo_tpot, args.gpu_usd_per_hour,
         )
         report_path.write_text(md, encoding="utf-8")

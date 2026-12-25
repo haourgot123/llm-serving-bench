@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup check up down vllm-baseline vllm-tuned bench-baseline bench-tuned compare clean
+.PHONY: help setup check up dcgm down vllm-baseline vllm-tuned bench-baseline bench-tuned compare clean
 
 # Configurable defaults (override via: make bench-tuned MODEL=... RATES="1 2 4")
 # Hugging Face model ID to serve and benchmark
@@ -20,14 +20,24 @@ OUTPUT_LEN       ?= 128
 PREFIX_LEN       ?= 256
 # Total requests sent per rate step
 NUM_PROMPTS      ?= 100
+# Warmup requests sent before sweep to eliminate cold-start skew (0 skips)
+WARMUP           ?= 5
 # Max allowed p95 Time To First Token (ms)
 SLO_TTFT         ?= 600
 # Max allowed p95 Time Per Output Token (ms)
 SLO_TPOT         ?= 50
+# Docker image tag for vllm/vllm-openai (use latest on CUDA 13.2+ hosts)
+VLLM_TAG         ?= latest-cu130
 # Hourly GPU rental price in USD (used for $/1M output tokens)
-GPU_USD_PER_HOUR ?= 0.35
-# Output path for the generated Markdown report
-REPORT           ?= results/report.md
+GPU_USD_PER_HOUR ?= 0.237
+# Optional scenario name to isolate outputs under results/<SCENARIO>/ (prevents overwriting)
+SCENARIO         ?=
+# Output path for the generated Markdown report (auto-set when SCENARIO is provided)
+REPORT           ?= $(if $(SCENARIO),results/$(SCENARIO)/report.md,results/report.md)
+# Run directory prefix (results/<SCENARIO> or results)
+RESULT_ROOT      := $(if $(SCENARIO),results/$(SCENARIO),results)
+RUN_A            ?= $(RESULT_ROOT)/baseline
+RUN_B            ?= $(RESULT_ROOT)/tuned
 
 # vLLM flags for baseline (optimizations off) and tuned runs
 BASELINE_ARGS ?= --no-enable-prefix-caching --no-enable-chunked-prefill
@@ -45,27 +55,30 @@ check: ## Audit prerequisites without installing anything
 up: ## Start Prometheus and Grafana
 	docker compose up -d
 
+dcgm: ## Start NVIDIA DCGM Exporter for GPU VRAM/utilization metrics (GPU host)
+	docker compose --profile gpu up -d dcgm-exporter
+
 down: ## Stop all containers
 	docker compose --profile gpu down
 
 vllm-baseline: ## Start/recreate vLLM with baseline flags (GPU host)
-	VLLM_MODEL="$(MODEL)" VLLM_ARGS="$(BASELINE_ARGS)" docker compose --profile gpu up -d --wait --force-recreate vllm
+	VLLM_TAG="$(VLLM_TAG)" VLLM_MODEL="$(MODEL)" VLLM_ARGS="$(BASELINE_ARGS)" docker compose --profile gpu up -d --wait --force-recreate vllm
 
 vllm-tuned: ## Start/recreate vLLM with tuned flags (GPU host)
-	VLLM_MODEL="$(MODEL)" VLLM_ARGS="$(TUNED_ARGS)" docker compose --profile gpu up -d --wait --force-recreate vllm
+	VLLM_TAG="$(VLLM_TAG)" VLLM_MODEL="$(MODEL)" VLLM_ARGS="$(TUNED_ARGS)" docker compose --profile gpu up -d --wait --force-recreate vllm
 
-bench-baseline: ## Run benchmark sweep and save to results/baseline/
+bench-baseline: ## Run benchmark sweep and save to results/[SCENARIO/]baseline/
 	MODE="$(MODE)" BASE_URL="$(BASE_URL)" MODEL="$(MODEL)" RATES="$(RATES)" CCUS="$(CCUS)" \
 	INPUT_LEN="$(INPUT_LEN)" OUTPUT_LEN="$(OUTPUT_LEN)" PREFIX_LEN="$(PREFIX_LEN)" \
-	NUM_PROMPTS="$(NUM_PROMPTS)" bash scripts/bench.sh baseline
+	NUM_PROMPTS="$(NUM_PROMPTS)" WARMUP="$(WARMUP)" bash scripts/bench.sh "$(if $(SCENARIO),$(SCENARIO)/baseline,baseline)"
 
-bench-tuned: ## Run benchmark sweep and save to results/tuned/
+bench-tuned: ## Run benchmark sweep and save to results/[SCENARIO/]tuned/
 	MODE="$(MODE)" BASE_URL="$(BASE_URL)" MODEL="$(MODEL)" RATES="$(RATES)" CCUS="$(CCUS)" \
 	INPUT_LEN="$(INPUT_LEN)" OUTPUT_LEN="$(OUTPUT_LEN)" PREFIX_LEN="$(PREFIX_LEN)" \
-	NUM_PROMPTS="$(NUM_PROMPTS)" bash scripts/bench.sh tuned
+	NUM_PROMPTS="$(NUM_PROMPTS)" WARMUP="$(WARMUP)" bash scripts/bench.sh "$(if $(SCENARIO),$(SCENARIO)/tuned,tuned)"
 
 compare: ## Compare baseline vs tuned results against SLO thresholds and write report
-	python3 scripts/compare.py results/baseline results/tuned \
+	python3 scripts/compare.py "$(RUN_A)" "$(RUN_B)" \
 		--slo-ttft "$(SLO_TTFT)" \
 		--slo-tpot "$(SLO_TPOT)" \
 		--gpu-usd-per-hour "$(GPU_USD_PER_HOUR)" \
